@@ -109,6 +109,9 @@ LOG_FILE = os.path.join(LOG_DIR, "sistem.log")
 # Node ID (NODE_NAME'den türetilir; job yenilenince değişmez)
 NODE_ID_FILE = os.path.join(DATA_DIR, ".node_id")
 NODE_ID = hashlib.md5(NODE_NAME.encode("utf-8")).hexdigest()[:8]
+
+# Panelin node sürümünü tanıması için (run script desteği vb.)
+NODE_VERSION = "2026-11-29-runscript"
 try:
     with open(NODE_ID_FILE, "w") as f:
         f.write(NODE_ID)
@@ -687,28 +690,76 @@ def start_user_server(username, data):
     if TUNNEL_MODE in ("bore", "auto"):
         start_user_tunnel(username, port)
 
-    # Forge kurulumu: master'dan gelen -jar komutunu @args dosyasına çevir
-    forge_args_marker = os.path.join(server_dir, "forge_args.txt")
-    if os.path.exists(forge_args_marker):
-        try:
-            with open(forge_args_marker, "r", encoding="utf-8") as f:
-                rel_args = f.read().strip()
-        except Exception:
-            rel_args = ""
-        args_path = os.path.join(server_dir, rel_args) if rel_args else ""
-        if args_path and os.path.exists(args_path):
-            jvm_args = []
-            for a in (cmd or [])[1:]:
-                if a in ("-jar", SERVER_JAR_NAME, "nogui"):
-                    continue
-                jvm_args.append(a)
-            cmd = [java_path, *jvm_args, f"@{args_path}", "nogui"]
-            log.info(f"Forge args dosyası kullanılıyor: {args_path}")
+    # --- Özel başlatma scripti (admin): run.bat / start.sh ---
+    start_script = (data.get("start_script") or "").strip()
+    used_script = ""
+    if start_script:
+        safe = os.path.basename(start_script.replace("\\", "/"))
+        if safe != start_script or not re.match(r'^[A-Za-z0-9._ -]+\.(bat|cmd|sh)$', safe, re.IGNORECASE):
+            return {"success": False, "error": "Geçersiz başlatma scripti"}, 400
+        script_path = os.path.join(server_dir, safe)
 
-    if cmd and cmd[0].endswith("java"):
-        cmd[0] = java_path
-    if not cmd:
-        cmd = [java_path, f"-Xms{SERVER_RAM}", f"-Xmx{SERVER_RAM}", "-jar", SERVER_JAR_NAME, "nogui"]
+        # Cross-OS: panelde run.bat seçilmiş ama node Linux ise run.sh kullan
+        if not os.path.isfile(script_path):
+            base, ext = os.path.splitext(safe)
+            if ext.lower() in (".bat", ".cmd"):
+                alt = base + ".sh"
+            elif ext.lower() == ".sh":
+                alt = base + ".bat"
+            else:
+                alt = None
+            if alt and os.path.isfile(os.path.join(server_dir, alt)):
+                log.warning(f"'{safe}' bulunamadı, '{alt}' kullanılıyor (işletim sistemi uyumu).")
+                safe = alt
+                script_path = os.path.join(server_dir, safe)
+
+        if not os.path.isfile(script_path):
+            return {"success": False, "error": f"Başlatma scripti bulunamadı: {safe}"}, 404
+        if os.path.getsize(script_path) == 0:
+            return {"success": False, "error": f"Başlatma scripti boş: {safe} (yeniden yükleyin)"}, 400
+
+        is_bat = safe.lower().endswith((".bat", ".cmd"))
+        if is_bat and os.name != "nt":
+            return {"success": False, "error": "Node Linux: .bat çalıştırılamaz. run.sh yükleyin."}, 400
+        if (not is_bat) and os.name == "nt":
+            return {"success": False, "error": "Node Windows: .sh çalıştırılamaz. run.bat kullanın."}, 400
+
+        if is_bat:
+            cmd = ["cmd", "/c", safe]
+        else:
+            shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+            cmd = [shell, safe]
+        used_script = safe
+        log.info(f"Özel başlatma scripti kullanılıyor: {script_path}")
+    else:
+        # Forge kurulumu: master'dan gelen -jar komutunu @args dosyasına çevir
+        forge_args_marker = os.path.join(server_dir, "forge_args.txt")
+        if os.path.exists(forge_args_marker):
+            try:
+                with open(forge_args_marker, "r", encoding="utf-8") as f:
+                    rel_args = f.read().strip()
+            except Exception:
+                rel_args = ""
+            args_path = os.path.join(server_dir, rel_args) if rel_args else ""
+            if args_path and os.path.exists(args_path):
+                jvm_args = []
+                for a in (cmd or [])[1:]:
+                    if a in ("-jar", SERVER_JAR_NAME, "nogui"):
+                        continue
+                    jvm_args.append(a)
+                cmd = [java_path, *jvm_args, f"@{args_path}", "nogui"]
+                log.info(f"Forge args dosyası kullanılıyor: {args_path}")
+
+        if cmd and cmd[0].endswith("java"):
+            cmd[0] = java_path
+        if not cmd:
+            cmd = [java_path, f"-Xms{SERVER_RAM}", f"-Xmx{SERVER_RAM}", "-jar", SERVER_JAR_NAME, "nogui"]
+
+    # Script içindeki `java` komutu da bulunsun diye Java klasörünü PATH'e ekle
+    env = os.environ.copy()
+    java_dir = os.path.dirname(java_path or "")
+    if java_dir:
+        env["PATH"] = java_dir + os.pathsep + env.get("PATH", "")
 
     try:
         log.info(f"Sunucu başlatılıyor: {username} | {' '.join(cmd)}")
@@ -719,6 +770,7 @@ def start_user_server(username, data):
             stderr=subprocess.STDOUT,
             stdin=subprocess.PIPE,
             bufsize=1,
+            env=env,
         )
         user_processes[username] = proc
         user_ports[username] = port
@@ -727,7 +779,14 @@ def start_user_server(username, data):
         threading.Thread(target=enqueue_output, args=(proc.stdout, user_console_queues[username], username), daemon=True).start()
 
         address = resolve_user_address(username, port)
-        return {"success": True, "message": "Server started", "address": address, "node_id": NODE_ID}
+        return {
+            "success": True,
+            "message": "Server started",
+            "address": address,
+            "node_id": NODE_ID,
+            "mode": "script" if used_script else "jar",
+            "script": used_script,
+        }
     except Exception as e:
         log.error(f"Sunucu başlatma hatası ({username}): {e}")
         return {"success": False, "error": str(e)}, 500
@@ -741,6 +800,7 @@ def root():
         "type": "compute_node",
         "node_id": NODE_ID,
         "node_name": NODE_NAME,
+        "node_version": NODE_VERSION,
         "public_url": get_node_public_url(),
         "info": get_system_info(),
     })
@@ -923,6 +983,7 @@ def send_heartbeat():
                 "secret": NODE_SECRET,
                 "node_id": NODE_ID,
                 "node_name": NODE_NAME,
+                "node_version": NODE_VERSION,
                 "status": "online",
                 "timestamp": datetime.utcnow().isoformat() + "Z",
                 "tunnel_mode": TUNNEL_MODE,
