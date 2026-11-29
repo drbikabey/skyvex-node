@@ -49,7 +49,17 @@ def env_int(name, default):
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Master Panel (SkyVex)
+# Birden fazla adres desteklenir: ilk çalışan kullanılır (duckdns çökerse IP'ye düşer).
+# MASTER_PANEL_URLS="http://a:15576,http://b:15576" ile tamamen özelleştirilebilir.
 MASTER_PANEL_URL = env_str("MASTER_PANEL_URL", "http://skyvex.duckdns.org:15576").rstrip("/")
+MASTER_PANEL_URLS = []
+for _u in env_str(
+    "MASTER_PANEL_URLS",
+    f"{MASTER_PANEL_URL},http://78.154.103.7:15576",
+).split(","):
+    _u = _u.strip().rstrip("/")
+    if _u and _u not in MASTER_PANEL_URLS:
+        MASTER_PANEL_URLS.append(_u)
 HEARTBEAT_ENDPOINT = "/api/node_report"
 NODE_SECRET = env_str("NODE_SECRET", "skyvex_secret_123")
 HEARTBEAT_INTERVAL = env_int("HEARTBEAT_INTERVAL", 30)
@@ -346,6 +356,122 @@ def auto_setup_java(preferred_version=21):
         if sys_java:
             log.warning(f"Java {preferred_version} indirilemedi, sistem Java'sı kullanılıyor: {sys_java} (kararsız olabilir)")
         return sys_java
+
+
+# ====================== FORGE (node tarafı kurulum) ======================
+# Forge'un `libraries/` klasörü yüzlerce MB'dir ve panel senkronizasyonu
+# (150 MB toplam / 30 MB dosya) bunu taşıyamaz. Bu yüzden kütüphaneler
+# node'un kendisinde installer ile kurulur.
+FORGE_ARGS_RE = re.compile(
+    r'libraries[\\/]+net[\\/]+minecraftforge[\\/]+forge[\\/]+'
+    r'([0-9][^\\/\s"\']+)[\\/]+(unix|win)_args\.txt'
+)
+
+
+def _find_forge_version(server_dir):
+    """run.sh / run.bat / user_jvm_args.txt / forge_args.txt içinden Forge sürümünü bul."""
+    for name in ("run.sh", "run.bat", "run.cmd", "start.sh", "start.bat",
+                 "user_jvm_args.txt", "forge_args.txt"):
+        path = os.path.join(server_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except Exception:
+            continue
+        m = FORGE_ARGS_RE.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def ensure_forge_install(server_dir, java_path, log_lines=None):
+    """Forge kütüphaneleri eksikse node'da `--installServer` çalıştırır.
+
+    Dönüş: (ok, hata_mesajı). Forge değilse (True, None) döner.
+    """
+    if log_lines is None:
+        log_lines = []
+
+    version = _find_forge_version(server_dir)
+    if not version:
+        return True, None
+
+    forge_dir = os.path.join(server_dir, "libraries", "net", "minecraftforge", "forge", version)
+    args_name = "win_args.txt" if os.name == "nt" else "unix_args.txt"
+    args_path = os.path.join(forge_dir, args_name)
+    has_jar = False
+    if os.path.isdir(forge_dir):
+        try:
+            has_jar = any(f.endswith(".jar") for f in os.listdir(forge_dir))
+        except Exception:
+            has_jar = False
+
+    if os.path.isfile(args_path) and has_jar:
+        return True, None
+
+    # Disk kontrolü (Forge ~500 MB indirir)
+    try:
+        free_mb = shutil.disk_usage(server_dir).free / (1024 * 1024)
+        if free_mb < 400:
+            return False, f"Forge kurulumu için yetersiz disk alanı ({int(free_mb)} MB boş, ~500 MB gerekli)"
+    except Exception:
+        pass
+
+    installer_name = f"forge-{version}-installer.jar"
+    installer_url = (
+        f"https://maven.minecraftforge.net/net/minecraftforge/forge/"
+        f"{version}/{installer_name}"
+    )
+    installer_path = os.path.join(server_dir, installer_name)
+
+    log.info(f"Forge kütüphaneleri eksik ({version}); node'da kurulum başlatılıyor...")
+    log_lines.append(f"🔧 Forge {version} kütüphaneleri eksik, node'da kuruluyor (birkaç dakika)...")
+
+    # Forge run.sh 'user_jvm_args.txt' ister; yoksa boş şablon oluştur.
+    jvm_args = os.path.join(server_dir, "user_jvm_args.txt")
+    if not os.path.isfile(jvm_args):
+        try:
+            with open(jvm_args, "w", encoding="utf-8") as f:
+                f.write("# Forge JVM argümanları (SkyVex panel tarafından oluşturuldu)\n")
+        except Exception:
+            pass
+
+    try:
+        if (not os.path.isfile(installer_path)) or os.path.getsize(installer_path) < 1024:
+            req = urllib.request.Request(
+                installer_url, headers={"User-Agent": "Mozilla/5.0 SkyVexNode/1.1"}
+            )
+            with urllib.request.urlopen(req, timeout=180) as r, open(installer_path, "wb") as f:
+                shutil.copyfileobj(r, f)
+            log.info(f"Forge installer indirildi: {installer_url}")
+
+        proc = subprocess.run(
+            [java_path, "-jar", installer_path, "--installServer"],
+            cwd=server_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800,
+        )
+        out = (proc.stdout or b"").decode("utf-8", errors="replace")
+        tail = "\n".join(out.strip().splitlines()[-6:])
+        if tail:
+            log_lines.append(tail)
+
+        try:
+            os.remove(installer_path)
+        except Exception:
+            pass
+    except Exception as e:
+        log.error(f"Forge kurulum hatası: {e}")
+        return False, f"Forge kütüphaneleri kurulamadı: {e}"
+
+    if not os.path.isfile(args_path):
+        return False, (
+            f"Forge kurulumu tamamlanamadı: libraries/net/minecraftforge/forge/{version}/"
+            f"{args_name} oluşmadı. Java 17/21 ve internet bağlantısını kontrol edin."
+        )
+
+    log_lines.append(f"✅ Forge kütüphaneleri hazır: {version}")
+    return True, None
 
 
 # ====================== TÜNELLER ======================
@@ -687,6 +813,13 @@ def start_user_server(username, data):
 
     update_server_properties(server_dir, port)
 
+    # Forge kütüphaneleri node'da yoksa kur (panel senkronu bunları taşıyamaz)
+    pre_logs = []
+    forge_ok, forge_err = ensure_forge_install(server_dir, java_path, pre_logs)
+    if not forge_ok:
+        log.error(f"Forge hazırlanamadı ({username}): {forge_err}")
+        return {"success": False, "error": forge_err}, 500
+
     if TUNNEL_MODE in ("bore", "auto"):
         start_user_tunnel(username, port)
 
@@ -741,6 +874,12 @@ def start_user_server(username, data):
             except Exception:
                 rel_args = ""
             args_path = os.path.join(server_dir, rel_args) if rel_args else ""
+            # Master farklı işletim sistemi için yazmış olabilir (unix/win_args)
+            if args_path and not os.path.exists(args_path):
+                alt_name = "win_args.txt" if rel_args.endswith("unix_args.txt") else "unix_args.txt"
+                alt_path = os.path.join(os.path.dirname(args_path), alt_name)
+                if os.path.exists(alt_path):
+                    args_path = alt_path
             if args_path and os.path.exists(args_path):
                 jvm_args = []
                 for a in (cmd or [])[1:]:
@@ -776,6 +915,9 @@ def start_user_server(username, data):
         user_ports[username] = port
         user_console_queues[username] = queue.Queue()
         user_console_histories[username] = []
+        # Sunucu başlamadan önce üretilen loglar (Forge kurulumu vb.)
+        for line in pre_logs:
+            user_console_histories[username].append(f"[{time.strftime('%H:%M:%S')}] {line}\n")
         threading.Thread(target=enqueue_output, args=(proc.stdout, user_console_queues[username], username), daemon=True).start()
 
         address = resolve_user_address(username, port)
@@ -975,6 +1117,7 @@ def cleanup_disk_if_needed():
 
 def send_heartbeat():
     failures = 0
+    last_ok_base = ""
     while running:
         try:
             info = get_system_info()
@@ -1024,24 +1167,37 @@ def send_heartbeat():
             info["running_users"] = running_users
             info["tunnels"] = tunnels
 
-            url = f"{MASTER_PANEL_URL}{HEARTBEAT_ENDPOINT}"
-            timeout = 30 if url.startswith("https") else 20
-            try:
-                resp = requests.post(url, json=info, timeout=timeout, headers={"User-Agent": "SkyVex-Node/1.1"})
-                if resp.status_code == 200:
-                    log.info(f"✅ Heartbeat kabul edildi: {MASTER_PANEL_URL}")
-                    failures = 0
-                else:
-                    log.warning(f"⚠️ Master {resp.status_code}: {resp.text[:120]}")
-                    failures += 1
-            except Exception as e:
-                log.warning(f"Heartbeat hatası: {e}")
+            delivered = False
+            last_error = ""
+            for base in MASTER_PANEL_URLS:
+                url = f"{base}{HEARTBEAT_ENDPOINT}"
+                timeout = 30 if url.startswith("https") else 15
+                try:
+                    resp = requests.post(url, json=info, timeout=timeout,
+                                         headers={"User-Agent": "SkyVex-Node/1.1"})
+                    if resp.status_code == 200:
+                        if failures > 0 or base != last_ok_base:
+                            log.info(f"✅ Master bağlantısı kuruldu: {base}")
+                        last_ok_base = base
+                        failures = 0
+                        delivered = True
+                        break
+                    last_error = f"HTTP {resp.status_code}: {resp.text[:120]}"
+                    log.warning(f"⚠️ Master {base} -> {last_error}")
+                except Exception as e:
+                    last_error = str(e)
+            if not delivered:
                 failures += 1
-
-            if failures > 5:
-                wait = min(failures * 10, 300)
-                log.warning(f"⏳ {wait}s bekleniyor (art arda hata)...")
-                time.sleep(wait)
+                # Log spam'ini önle: ilk hatada ve sonra her 10 denemede bir yaz.
+                if failures == 1 or failures % 10 == 0:
+                    log.warning(
+                        f"❌ Master panel ulaşılamıyor ({failures}. deneme). "
+                        f"Panel kapalı olabilir. Çalışan Minecraft sunucuları durdurulmaz, "
+                        f"bağlantı gelince otomatik kayıt olunur. Son hata: {last_error}"
+                    )
+                if failures > 5:
+                    wait = min(failures * 10, 300)
+                    time.sleep(wait)
         except Exception as e:
             log.error(f"Heartbeat döngü hatası: {e}")
         time.sleep(HEARTBEAT_INTERVAL)
@@ -1067,7 +1223,7 @@ def main():
     global running
     log.info("=" * 60)
     log.info(f"🚀 SkyVex Node başlatıldı: {NODE_NAME} (ID: {NODE_ID})")
-    log.info(f"📡 Master: {MASTER_PANEL_URL}")
+    log.info(f"📡 Master: {', '.join(MASTER_PANEL_URLS)}")
     log.info(f"🔐 Tünel modu: {TUNNEL_MODE}")
     log.info(f"🌐 Node API: 0.0.0.0:{NODE_PORT} | public: {get_node_public_url()}")
     log.info(f"💾 Dosyalar: {FILES_DIR}")
